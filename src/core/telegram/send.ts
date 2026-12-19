@@ -1,7 +1,7 @@
-import type { Api } from "grammy";
+import type { Api, Transformer } from "grammy";
 import { GrammyError } from "grammy";
 import { LIMITS } from "../../config/limits.js";
-import { errorName, log } from "../log.js";
+import { errorDetail, errorName, log } from "../log.js";
 import { markdownToTelegramHtml } from "./format.js";
 import { toRichMarkdown } from "./rich.js";
 import { splitMarkdown } from "./split.js";
@@ -20,6 +20,20 @@ export function isParseError(err: unknown): boolean {
 export function isBadRequest(err: unknown): boolean {
   return err instanceof GrammyError && err.error_code === 400;
 }
+
+/**
+ * A message can name a topic that cannot be written to: a reply outside any topic
+ * carries a thread ID too, and a topic can be deleted while the answer is being
+ * written. Telegram then refuses the send, so it is repeated once without the topic
+ * and lands in the main chat instead of being lost.
+ */
+export const withoutMissingThread: Transformer = async (prev, method, payload, signal) => {
+  const result = await prev(method, payload, signal);
+  const threaded = payload && typeof payload === "object" && "message_thread_id" in payload && payload.message_thread_id !== undefined;
+  if (result.ok || !threaded || result.error_code !== 400 || !/thread not found|topic.*(not found|deleted|closed)/i.test(result.description)) return result;
+  log("thread_missing", { method });
+  return prev(method, { ...payload, message_thread_id: undefined }, signal);
+};
 
 export function retryAfterMs(err: unknown): number | null {
   if (err instanceof GrammyError && err.error_code === 429) return ((err.parameters.retry_after ?? 1) + 0.5) * 1000;
@@ -61,7 +75,7 @@ export async function sendAnswer(api: Api, target: Target, markdown: string): Pr
       sent++;
     } catch (err) {
       if (!isBadRequest(err)) throw err;
-      log("rich_fallback", { chat_id: target.chatId, error: errorName(err) });
+      log("rich_fallback", { chat_id: target.chatId, error: errorName(err), detail: errorDetail(err) });
       sent += await sendFormatted(api, target, chunk);
     }
   }
@@ -80,7 +94,7 @@ export async function sendFormatted(api: Api, target: Target, markdown: string):
       await withFloodRetry(() => api.sendMessage(target.chatId, markdownToTelegramHtml(chunk), { ...options, parse_mode: "HTML" }));
     } catch (err) {
       if (!isParseError(err)) throw err;
-      log("format_fallback", { chat_id: target.chatId, error: errorName(err) });
+      log("format_fallback", { chat_id: target.chatId, error: errorName(err), detail: errorDetail(err) });
       await withFloodRetry(() => api.sendMessage(target.chatId, chunk, options));
     }
   }

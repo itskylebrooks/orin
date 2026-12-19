@@ -10,10 +10,10 @@ import { attachmentOf, buildAttachment, deleteFiles } from "./attachments.js";
 import { type ChatDeps, runTurn } from "./chat.js";
 import { usd } from "./cost.js";
 import { langOf, t } from "./i18n.js";
-import { errorName, log } from "./log.js";
+import { errorDetail, errorName, log } from "./log.js";
 import { budgetOf } from "./spend.js";
 import { conversationKeyString, type ConversationKey } from "./store.js";
-import { sendPlain, type Target } from "./telegram/send.js";
+import { sendPlain, type Target, withoutMissingThread } from "./telegram/send.js";
 
 export interface BotRuntime {
   bot: Bot;
@@ -52,6 +52,7 @@ export const topicName = (text: string) => {
 export function createBot(deps: ChatDeps): BotRuntime {
   const { config, store } = deps;
   const bot = new Bot(config.telegramToken);
+  bot.api.config.use(withoutMissingThread);
   const deadlines = new Map<number, number>();
   const deadlineOf = (ctx: Context) => deadlines.get(ctx.update.update_id) ?? Date.now() + LIMITS.jobBudgetMs;
 
@@ -367,7 +368,7 @@ export function createBot(deps: ChatDeps): BotRuntime {
     });
   });
 
-  bot.catch((err) => log("update_failed", { update_id: err.ctx.update.update_id, error: errorName(err.error) }));
+  bot.catch((err) => log("update_failed", { update_id: err.ctx.update.update_id, error: errorName(err.error), detail: errorDetail(err.error) }));
 
   let ready: Promise<void> | undefined;
   return {
@@ -381,7 +382,9 @@ export function createBot(deps: ChatDeps): BotRuntime {
         log("update_done", { update_id: update.update_id, ms: Date.now() - started });
       } catch (err) {
         ready = bot.isInited() ? ready : undefined;
-        log("update_failed", { update_id: update.update_id, ms: Date.now() - started, error: errorName(err) });
+        // grammY wraps a handler's error; the cause is the useful part.
+        const cause = err instanceof Error && "error" in err ? err.error : err;
+        log("update_failed", { update_id: update.update_id, ms: Date.now() - started, error: errorName(cause), detail: errorDetail(cause) });
       } finally {
         deadlines.delete(update.update_id);
       }
