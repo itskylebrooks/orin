@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/telegram.ts": { "maxDuration": 300, "includeFiles": "prompts/**" },
+    "api/cleanup.ts": { "experimentalTriggers": [{ "type": "schedule/v1beta" }] }
+  },
+  "schedules": {
+    "cleanup": { "schedule": "17 3 * * *", "function": "api/cleanup" }
+  }
+}
