@@ -124,7 +124,18 @@ export function createBot(deps: ChatDeps): BotRuntime {
     if (from.is_bot) return;
     // Telegram's own notices ("topic created", "message pinned", ...) are not for the bot.
     if (isServiceMessage(ctx.message)) return;
-    if (await isAllowed(store, config.ownerId, from.id)) return next();
+    if (await isAllowed(store, config.ownerId, from.id)) {
+      // To learn when a thread ID in a private chat is a real topic: no content, only shape.
+      if (ctx.chat.type === "private") {
+        log("private_message", {
+          user_id: from.id,
+          thread: ctx.message.message_thread_id ?? null,
+          topic_flag: ctx.message.is_topic_message ?? false,
+          is_reply: Boolean(ctx.message.reply_to_message),
+        });
+      }
+      return next();
+    }
     // Strangers get one neutral reply in private, and silence everywhere else.
     if (ctx.chat.type !== "private" || !(await registerFirstContact(store, from))) return;
     // Two first messages can arrive at the same moment; only one of them asks.
