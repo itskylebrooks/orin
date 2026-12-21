@@ -1,4 +1,4 @@
-import { PRICING, type Rates, WEB_SEARCH_USD } from "../config/pricing.js";
+import { FAST_MODE_MULTIPLIER, PRICING, type Rates, WEB_SEARCH_USD } from "../config/pricing.js";
 
 /** The parts of an API usage report that cost money. Matches the SDK's usage objects. */
 export interface TokenCounts {
@@ -13,6 +13,8 @@ export interface UsageLike extends TokenCounts {
   /** One entry per sampling step: the answer, a compaction summary, a fallback model. */
   iterations?: Array<TokenCounts & { type?: string; model?: string | null }> | null;
   server_tool_use?: { web_search_requests?: number | null } | null;
+  /** "fast" when the call ran in fast mode, which costs a multiple of the normal rates. */
+  speed?: string | null;
 }
 
 export interface Charge {
@@ -61,7 +63,7 @@ export function computeCharge(requestedModel: string, usage: UsageLike): Charge 
     const stepModel = "model" in step && step.model ? step.model : requestedModel;
     const known = stepModel in PRICING;
     if (!known && !charge.unknownModels.includes(stepModel)) charge.unknownModels.push(stepModel);
-    charge.costUsd += tokensCost(known ? stepModel : requestedModel, step);
+    charge.costUsd += tokensCost(known ? stepModel : requestedModel, step) * (usage.speed === "fast" ? FAST_MODE_MULTIPLIER : 1);
     charge.inputTokens += n(step.input_tokens);
     charge.outputTokens += n(step.output_tokens);
     charge.cacheWriteTokens += n(step.cache_creation_input_tokens);

@@ -11,6 +11,12 @@ describe("computeCharge", () => {
     expect(computeCharge("claude-opus-5-5", usage).costUsd).toBeCloseTo(4 + 20 + 0.2 + 5, 9);
   });
 
+  it("doubles every rate for a call that ran in fast mode", () => {
+    const usage = { input_tokens: M, output_tokens: M, cache_read_input_tokens: M, cache_creation_input_tokens: M };
+    expect(computeCharge("claude-opus-5-5", { ...usage, speed: "fast" }).costUsd).toBeCloseTo(2 * (4 + 20 + 0.2 + 5), 9);
+    expect(computeCharge("claude-opus-5-5", { ...usage, speed: "standard" }).costUsd).toBeCloseTo(4 + 20 + 0.2 + 5, 9);
+  });
+
   it("reports the token counts it billed", () => {
     expect(computeCharge("claude-sonnet-5-5", { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 40 })).toMatchObject({
       inputTokens: 10,

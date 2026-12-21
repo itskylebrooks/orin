@@ -7,6 +7,8 @@ import { getRuntime } from "../src/runtime.js";
 
 // Thin Vercel adapter. Everything else lives in src/core and does not know about Vercel.
 
+const ATTEMPT_HEADER = "x-attempt";
+
 function secretMatches(given: string | null, expected: string): boolean {
   if (!given) return false;
   const a = Buffer.from(given);
@@ -30,13 +32,27 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (typeof update?.update_id !== "number") return new Response("bad request", { status: 400 });
 
+  // A message that ran out of time is sent here once more by this function itself (see below).
+  const fast = request.headers.get(ATTEMPT_HEADER) === "fast";
+
   // Telegram retries when it does not get a fast 200; a retry must not answer twice.
-  if (!(await store.claimUpdate(update.update_id))) {
+  if (!fast && !(await store.claimUpdate(update.update_id))) {
     log("update_duplicate", { update_id: update.update_id });
     return new Response("ok");
   }
 
   // Answer Telegram now and keep working in the background.
-  waitUntil(handle(update, received + LIMITS.jobBudgetMs));
+  // A function run ends after 300 seconds. A second attempt therefore runs as a
+  // new request to this same URL, with a time budget of its own.
+  const url = request.url;
+  const retryFast = async () => {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": config.webhookSecret, [ATTEMPT_HEADER]: "fast" },
+      body: JSON.stringify(update),
+    });
+    return response.ok;
+  };
+  waitUntil(handle(update, received + LIMITS.jobBudgetMs, fast ? { fast: true } : { retryFast }));
   return new Response("ok");
 }

@@ -831,6 +831,58 @@ describe("bot", () => {
     expect(texts).toEqual(["Partial answer", "That request took too long, so I stopped here. Please split it into smaller parts."]);
   });
 
+  it("starts a second attempt in fast mode when the first runs out of time", async () => {
+    const { runtime, store, requests, outbox } = setup([{ deltas: ["Partial answer"], hang: true }, { deltas: ["Full answer"], usage: { input_tokens: 1000, output_tokens: 500, speed: "fast" } }]);
+    await runtime.handle(press(OWNER, "model:opus"));
+    const update = message(OWNER, "write a long file");
+    let retries = 0;
+    await runtime.handle(update, Date.now() + 50, { retryFast: async () => ++retries > 0 });
+    expect(retries).toBe(1);
+    expect(requests[0]?.speed).toBeUndefined();
+    // The first attempt sends only the notice, and stores nothing.
+    expect(outbox().map((m) => m.text)).toEqual(["This is taking longer than usual. I'm trying once more at a higher speed."]);
+    const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 0 }, OWNER);
+    expect(await store.getMessages(conversation.id)).toHaveLength(0);
+
+    // The second attempt is the same update again, marked as fast.
+    await runtime.handle(update, undefined, { fast: true });
+    expect(requests[1]?.speed).toBe("fast");
+    expect(outbox().at(-1)?.text).toBe("Full answer");
+    expect(await store.getMessages(conversation.id)).toHaveLength(2);
+    // 1000 input and 500 output tokens on Opus at twice the normal rates, plus the cut-off first attempt.
+    expect(await store.monthSpend(OWNER, currentMonth())).toBeCloseTo(2 * (0.004 + 0.01) + 0.00402, 9);
+  });
+
+  it("gives up with the usual message when the second attempt also runs out of time, or cannot be started", async () => {
+    const second = setup({ deltas: [], hang: true });
+    await second.runtime.handle(press(OWNER, "model:opus"));
+    await second.runtime.handle(message(OWNER, "x"), Date.now() + 50, { fast: true });
+    expect(second.requests[0]?.speed).toBe("fast");
+    expect(second.outbox().map((m) => m.text)).toEqual(["That request took too long, so I stopped here. Please split it into smaller parts."]);
+
+    const unstarted = setup({ deltas: [], hang: true });
+    await unstarted.runtime.handle(press(OWNER, "model:opus"));
+    await unstarted.runtime.handle(message(OWNER, "x"), Date.now() + 50, { retryFast: async () => false });
+    expect(unstarted.outbox().map((m) => m.text)).toEqual(["That request took too long, so I stopped here. Please split it into smaller parts."]);
+  });
+
+  it("goes on at normal speed when fast mode is not available", async () => {
+    const limited = Anthropic.APIError.generate(429, { type: "error", error: { type: "rate_limit_error", message: "fast mode rate limit" } }, "fast mode rate limit", new Headers());
+    const { runtime, requests, outbox } = setup([{ deltas: [], error: limited }, { deltas: ["Answer"] }]);
+    await runtime.handle(press(OWNER, "model:opus"));
+    await runtime.handle(message(OWNER, "x"), undefined, { fast: true });
+    expect(requests.map((r) => r.speed)).toEqual(["fast", undefined]);
+    expect(outbox().map((m) => m.text)).toEqual(["Answer"]);
+  });
+
+  it("does not try a second time on a model without fast mode", async () => {
+    const { runtime, outbox } = setup({ deltas: [], hang: true });
+    let retries = 0;
+    await runtime.handle(message(OWNER, "x"), Date.now() + 50, { retryFast: async () => ++retries > 0 });
+    expect(retries).toBe(0);
+    expect(outbox().map((m) => m.text)).toEqual(["That request took too long, so I stopped here. Please split it into smaller parts."]);
+  });
+
   it("tells the user when a request is refused", async () => {
     const refused = setup({ deltas: [], stopReason: "refusal" });
     await refused.runtime.handle(message(OWNER, "x"));

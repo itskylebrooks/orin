@@ -50,7 +50,7 @@ export type Outcome = (
   | { kind: "refused" }
   | { kind: "timeout"; text: string }
   | { kind: "stopped"; text: string }
-  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean; badRequest?: boolean }
+  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean; badRequest?: boolean; fast?: boolean }
 ) & { usage: UsageLike | null };
 
 export interface GenerateOptions {
@@ -64,6 +64,8 @@ export interface GenerateOptions {
   userName?: string;
   /** The note the person saved with /memory; private chats only. */
   memory?: string;
+  /** Ask for fast mode, on models that have it. */
+  fast?: boolean;
 }
 
 /** Maps an API failure to what the user should be told. Most specific first. */
@@ -136,6 +138,7 @@ export async function generate(
   options: GenerateOptions,
 ): Promise<Outcome> {
   const model = MODELS[conversation.model];
+  const fast = Boolean(options.fast && model.fast);
   const started = Date.now();
   let text = "";
   let cut: "timeout" | "stopped" | undefined;
@@ -147,6 +150,7 @@ export async function generate(
     max_tokens: LIMITS.maxOutputTokens,
     thinking: { type: "adaptive" },
     output_config: { effort: LIMITS.effort },
+    ...(fast ? { speed: "fast" as const } : {}),
     // Cached prefix: the system prompt, then (top-level) the conversation so far.
     system: [
       { type: "text", text: deps.config.systemPrompt, cache_control: { type: "ephemeral" } },
@@ -201,12 +205,13 @@ export async function generate(
       stop_reason: message.stop_reason,
       ms: Date.now() - started,
       compacted: message.content.some((block) => block.type === "compaction"),
+      fast: message.usage.speed === "fast",
     });
     if (message.stop_reason === "refusal") return { kind: "refused", usage };
     return { kind: "done", text, message, usage };
   } catch (err) {
     if (cut) {
-      log(cut === "timeout" ? "model_timeout" : "model_stopped", { conversation_id: conversation.id, ms: Date.now() - started, chars: text.length });
+      log(cut === "timeout" ? "model_timeout" : "model_stopped", { conversation_id: conversation.id, ms: Date.now() - started, chars: text.length, fast });
       return { kind: cut, text, usage };
     }
     const reason = classifyError(err);
@@ -222,7 +227,7 @@ export async function generate(
     const containerExpired =
       Boolean(conversation.containerId) && err instanceof Anthropic.APIError && (err.status === 400 || err.status === 404) && /container/i.test(err.message);
     const badRequest = reason === "error" && err instanceof Anthropic.APIError && err.status === 400 && !containerExpired;
-    return { kind: "failed", reason, usage, containerExpired, badRequest };
+    return { kind: "failed", reason, usage, containerExpired, badRequest, fast };
   } finally {
     clearTimeout(timer);
     clearInterval(stopPoll);
@@ -263,9 +268,11 @@ export async function answer(
   const result: Answer = { outcome: { kind: "failed", reason: "error", usage: null }, usages: [], parts: [], containerId: conversation.containerId };
   let prefix = "";
   let retriedContainer = false;
+  let fast = options.fast;
   for (let call = 0; ; call++) {
     const outcome = await generate(deps, { ...conversation, containerId: result.containerId }, sent, {
       ...options,
+      fast,
       onText: (text) => options.onText?.(prefix + text),
     });
     result.usages.push(outcome.usage);
@@ -276,6 +283,12 @@ export async function answer(
       retriedContainer = true;
       result.containerId = undefined;
       log("container_expired", { conversation_id: conversation.id });
+      continue;
+    }
+    if (outcome.kind === "failed" && outcome.fast && outcome.reason !== "credits") {
+      // Fast mode has its own rate limit and can be unavailable: go on at normal speed.
+      fast = false;
+      log("fast_unavailable", { conversation_id: conversation.id });
       continue;
     }
     if (outcome.kind === "failed" && outcome.badRequest && !result.droppedThinking && hasThinking(sent)) {
@@ -410,6 +423,10 @@ export interface TurnInput {
   isPrivate: boolean;
   /** Epoch ms by which the job must have finished sending. */
   deadline: number;
+  /** True for the second attempt at a message, which runs in fast mode. */
+  fast?: boolean;
+  /** Starts that second attempt as a new job with its own time budget. Resolves false if it could not be started. */
+  retryFast?: () => Promise<boolean>;
 }
 
 // Two quick messages in one conversation would otherwise read the same history
@@ -443,6 +460,7 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
   const lockKey = conversationKeyString(input.key);
   return inOrder(lockKey, async () => {
     const { store } = deps;
+    let retry: string | undefined;
     const target: Target = { chatId: input.key.chatId, threadId: input.key.threadId || undefined };
 
     const budget = await budgetOf(store, input.userId);
@@ -485,6 +503,7 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
       try {
         result = await answer(deps, conversation, [...history, incoming], {
           deadline: input.deadline,
+          fast: input.fast,
           userName: input.userName,
           memory: input.memory,
           onText: (text) => draft.update(text),
@@ -511,6 +530,11 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
         }
         case "timeout":
         case "stopped":
+          if (outcome.kind === "timeout" && !input.fast && input.retryFast && MODELS[conversation.model].fast) {
+            // Out of time at normal speed: start over in fast mode. Nothing of this attempt is sent or stored.
+            retry = conversation.id;
+            break;
+          }
           if (outcome.text.trim()) {
             await sendAnswer(api, target, outcome.text);
             await store.appendMessages(conversation.id, [incoming, { role: "assistant", content: outcome.text }]);
@@ -527,6 +551,12 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
       }
     } finally {
       await store.releaseLock(lockKey).catch((err) => log("lock_release_failed", { error: errorName(err) }));
+    }
+    if (retry) {
+      // After the lock is released, so the new job does not wait for this one.
+      const started = await (input.retryFast?.() ?? Promise.resolve(false)).catch(() => false);
+      log("fast_retry", { conversation_id: retry, started });
+      await sendPlain(api, target, t(input.lang, started ? "retrying_fast" : "too_long")).catch(() => {});
     }
   });
 }

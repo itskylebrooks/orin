@@ -33,3 +33,9 @@ export const PRICING: Record<string, ModelPrice> = {
 
 /** Web search: $10 per 1,000 searches, on top of token costs. */
 export const WEB_SEARCH_USD = 0.01;
+
+/**
+ * Fast mode costs this multiple of every token rate above.
+ * Source: https://platform.claude.com/docs/en/build-with-claude/fast-mode (read 2026-12-21).
+ */
+export const FAST_MODE_MULTIPLIER = 2;

@@ -18,7 +18,7 @@ import { sendPlain, type Target, withoutMissingThread } from "./telegram/send.js
 export interface BotRuntime {
   bot: Bot;
   /** Processes one update. `deadline` is the epoch ms by which work must stop. Never throws. */
-  handle(update: Update, deadline?: number): Promise<void>;
+  handle(update: Update, deadline?: number, attempt?: Attempt): Promise<void>;
 }
 
 // Message fields that mark a service message: something Telegram reports about
@@ -49,11 +49,20 @@ export const topicName = (text: string) => {
   return line.length > 40 ? `${line.slice(0, 39).trimEnd()}…` : line || "📢";
 };
 
+/** Which attempt at an update this is, and how to start the next one. */
+export interface Attempt {
+  /** True for the second attempt, which runs in fast mode. */
+  fast?: boolean;
+  /** Starts the second attempt as a new job. Resolves false if it could not be started. */
+  retryFast?: () => Promise<boolean>;
+}
+
 export function createBot(deps: ChatDeps): BotRuntime {
   const { config, store } = deps;
   const bot = new Bot(config.telegramToken);
   bot.api.config.use(withoutMissingThread);
   const deadlines = new Map<number, number>();
+  const attempts = new Map<number, Attempt>();
   const deadlineOf = (ctx: Context) => deadlines.get(ctx.update.update_id) ?? Date.now() + LIMITS.jobBudgetMs;
 
   const keyOf = (ctx: Context): ConversationKey => {
@@ -354,7 +363,9 @@ export function createBot(deps: ChatDeps): BotRuntime {
 
     // An album arrives as one update per photo. The first one to get here
     // answers, after giving the others a moment to be added to the history.
-    if (message.media_group_id) {
+    const attempt = attempts.get(ctx.update.update_id);
+    // A second attempt is the album's answering update again, so it skips the check.
+    if (message.media_group_id && !attempt?.fast) {
       const first = await store.claimNotice(`album:${ctx.chat.id}:${message.media_group_id}`, 3600);
       if (!first) {
         const conversation = await store.getOrCreateConversation(keyOf(ctx), ctx.from.id);
@@ -376,6 +387,8 @@ export function createBot(deps: ChatDeps): BotRuntime {
       memory: isPrivate ? ((await store.getMemory(ctx.from.id)) ?? undefined) : undefined,
       isPrivate,
       deadline: deadlineOf(ctx),
+      fast: attempt?.fast,
+      retryFast: attempt?.retryFast,
     });
   });
 
@@ -384,9 +397,10 @@ export function createBot(deps: ChatDeps): BotRuntime {
   let ready: Promise<void> | undefined;
   return {
     bot,
-    async handle(update, deadline) {
+    async handle(update, deadline, attempt) {
       const started = Date.now();
       if (deadline) deadlines.set(update.update_id, deadline);
+      if (attempt) attempts.set(update.update_id, attempt);
       try {
         await (ready ??= bot.init());
         await bot.handleUpdate(update);
@@ -398,6 +412,7 @@ export function createBot(deps: ChatDeps): BotRuntime {
         log("update_failed", { update_id: update.update_id, ms: Date.now() - started, error: errorName(cause), detail: errorDetail(cause) });
       } finally {
         deadlines.delete(update.update_id);
+        attempts.delete(update.update_id);
       }
     },
   };

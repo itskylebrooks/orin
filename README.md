@@ -72,7 +72,7 @@ One message goes through these steps:
 6. **The answer is shown.** In a private chat it appears live as a draft and is then sent as a rich message. Files the model created are sent as documents.
 7. **The turn is saved.** The messages go to the database, and the cost of the call is recorded for that person and month.
 
-A person who is over their cap gets a short notice instead, and the model is not called. In a group, the bot answers only when it is mentioned or replied to. If a request is about to pass Vercel's 300 seconds, the bot sends what it has.
+A person who is over their cap gets a short notice instead, and the model is not called. In a group, the bot answers only when it is mentioned or replied to. If a request is about to pass Vercel's 300 seconds, the bot starts it once more in fast mode on models that have it (the same model writing faster, at twice the price), as a new function run with its own 300 seconds. Otherwise, or if that also runs out of time, it sends what it has.
 
 ## APIs and services
 
@@ -176,7 +176,7 @@ The fixed messages follow the person's Telegram language: Russian for Russian, E
 - The default cap is $100 per user per calendar month in `Europe/Berlin`; change one user's cap from their card in `/users`, or with `/setcap`. At the cap the bot replies politely and stops until the next month.
 - The cap, time zone, compaction threshold, search limit and other knobs are in [src/config/limits.ts](src/config/limits.ts). Model IDs are in [src/config/models.ts](src/config/models.ts).
 - Telegram limits: bots can download files up to 20 MB and send files up to 50 MB.
-- A request that would run past Vercel's 300 seconds is stopped cleanly: the bot sends what it has and asks the user to split the request.
+- A request that would run past Vercel's 300 seconds is stopped cleanly. On Opus it gets one second attempt in fast mode; after that the bot sends what it has and asks the user to split the request.
 
 ## Data and privacy
 
