@@ -144,6 +144,8 @@ export async function generate(
   let cut: "timeout" | "stopped" | undefined;
   // Kept up to date from stream events, so a call that is cut off can still be billed.
   let usage: UsageLike | null = null;
+  // What the reply consisted of so far, for the log line of a call that is cut off. Block types and sizes only.
+  const progress = { blocks: [] as string[], open: false, toolInputChars: 0, lastEventAt: started };
 
   const stream = deps.anthropic.beta.messages.stream({
     model: model.id,
@@ -176,6 +178,12 @@ export async function generate(
     options.onText?.(text);
   });
   stream.on("streamEvent", (event) => {
+    progress.lastEventAt = Date.now();
+    if (event.type === "content_block_start") {
+      progress.blocks.push(event.content_block.type);
+      progress.open = true;
+    } else if (event.type === "content_block_stop") progress.open = false;
+    else if (event.type === "content_block_delta" && event.delta.type === "input_json_delta") progress.toolInputChars += event.delta.partial_json.length;
     if (event.type === "message_start") usage = event.message.usage;
     else if (event.type === "message_delta") usage = mergeUsage(usage, event.usage);
     // Text and tool calls both show as "typing" until there is a file to send.
@@ -211,7 +219,18 @@ export async function generate(
     return { kind: "done", text, message, usage };
   } catch (err) {
     if (cut) {
-      log(cut === "timeout" ? "model_timeout" : "model_stopped", { conversation_id: conversation.id, ms: Date.now() - started, chars: text.length, fast });
+      log(cut === "timeout" ? "model_timeout" : "model_stopped", {
+        conversation_id: conversation.id,
+        ms: Date.now() - started,
+        chars: text.length,
+        fast,
+        // Where the time went: a long tool input means the model was still writing code,
+        // a long idle time after a tool call means the code was running, or the stream stalled.
+        blocks: progress.blocks.join(","),
+        writing: progress.open ? progress.blocks.at(-1) : undefined,
+        tool_input_chars: progress.toolInputChars,
+        idle_ms: Date.now() - progress.lastEventAt,
+      });
       return { kind: cut, text, usage };
     }
     const reason = classifyError(err);

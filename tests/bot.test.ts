@@ -49,6 +49,8 @@ function plain<T>(messages: T): T {
 interface Script {
   deltas: string[];
   hang?: boolean;
+  /** Raw stream events emitted before the text. */
+  events?: object[];
   stopReason?: string;
   /** Content blocks of the final message; defaults to one text block. */
   content?: unknown[];
@@ -100,6 +102,7 @@ function fakeAnthropic(scripts: Script | Script[]) {
             async finalMessage() {
               if (script.error) throw script.error;
               for (const handler of handlers.streamEvent ?? []) handler({ type: "message_start", message: { usage: { input_tokens: 1000, output_tokens: 1 } } });
+              for (const event of script.events ?? []) for (const handler of handlers.streamEvent ?? []) handler(event);
               for (const delta of script.deltas) for (const handler of handlers.text ?? []) handler(delta);
               if (script.hang) await new Promise((_resolve, reject) => (abort = () => reject(new Error("aborted"))));
               return {
@@ -881,6 +884,22 @@ describe("bot", () => {
     await runtime.handle(message(OWNER, "x"), Date.now() + 50, { retryFast: async () => ++retries > 0 });
     expect(retries).toBe(0);
     expect(outbox().map((m) => m.text)).toEqual(["That request took too long, so I stopped here. Please split it into smaller parts."]);
+  });
+
+  it("logs what the reply consisted of when it runs out of time, without its content", async () => {
+    const lines: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+    const events = [
+      { type: "content_block_start", index: 0, content_block: { type: "thinking" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "server_tool_use", name: "bash_code_execution" } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"command":"secret"' } },
+    ];
+    const { runtime } = setup({ deltas: [], hang: true, events });
+    await runtime.handle(message(OWNER, "x"), Date.now() + 50);
+    const line = lines.find((l) => l.includes("model_timeout")) ?? "";
+    expect(JSON.parse(line)).toMatchObject({ blocks: "thinking,server_tool_use", writing: "server_tool_use", tool_input_chars: 19 });
+    expect(line).not.toContain("secret");
   });
 
   it("tells the user when a request is refused", async () => {
