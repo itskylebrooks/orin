@@ -50,7 +50,7 @@ export type Outcome = (
   | { kind: "refused" }
   | { kind: "timeout"; text: string }
   | { kind: "stopped"; text: string }
-  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean }
+  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean; badRequest?: boolean }
 ) & { usage: UsageLike | null };
 
 export interface GenerateOptions {
@@ -83,12 +83,45 @@ export function memoryContext(note: string): string {
 }
 
 /** The part of the system prompt that changes from turn to turn. */
-export function turnContext(userName?: string): string {
-  const lines = [`Today's date: ${new Intl.DateTimeFormat("en-CA", { timeZone: LIMITS.timeZone }).format(new Date())}`];
+export function turnContext(userName?: string): string | undefined {
   // A name is typed by a person, so keep it to one short line.
   const name = userName?.replace(/\s+/g, " ").trim().slice(0, 64);
-  if (name) lines.push(`You are talking with ${name}.`);
-  return lines.join("\n");
+  return name ? `You are talking with ${name}.` : undefined;
+}
+
+const DATE_NOTE = /^\[Automatic note, not written by the user: today's date is (\d{4}-\d{2}-\d{2})\.\]$/;
+
+/**
+ * States today's date in the user's message, when the conversation does not
+ * already state it. The date is not in the system prompt: a model's earlier
+ * thinking is only valid while everything before it stays the same, so a
+ * prompt that changed at midnight made every running conversation fail.
+ */
+type UserContent = string | Anthropic.Beta.BetaContentBlockParam[];
+
+export function withDate(content: UserContent, history: StoredMessage[], now = new Date()): UserContent {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: LIMITS.timeZone }).format(now);
+  const stated = history
+    .flatMap((message) => (message.role === "user" && Array.isArray(message.content) ? message.content : []))
+    .flatMap((block) => (block.type === "text" ? [DATE_NOTE.exec(block.text)?.[1]] : []))
+    .filter(Boolean)
+    .at(-1);
+  if (stated === today) return content;
+  const note = { type: "text" as const, text: `[Automatic note, not written by the user: today's date is ${today}.]` };
+  return [note, ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content)];
+}
+
+/** The same messages without the model's thinking, which the API rejects once what came before it has changed. */
+export function withoutThinking(messages: StoredMessage[]): StoredMessage[] {
+  return messages.map((message) => {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+    const kept = message.content.filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
+    return { ...message, content: kept.length ? kept : [{ type: "text" as const, text: "…" }] };
+  });
+}
+
+function hasThinking(messages: StoredMessage[]): boolean {
+  return messages.some((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b.type === "thinking" || b.type === "redacted_thinking"));
 }
 
 /**
@@ -119,7 +152,7 @@ export async function generate(
       { type: "text", text: deps.config.systemPrompt, cache_control: { type: "ephemeral" } },
       // Everything that differs per person or per turn goes after the cached prompt.
       ...(options.memory ? [{ type: "text" as const, text: memoryContext(options.memory) }] : []),
-      { type: "text", text: turnContext(options.userName) },
+      ...(turnContext(options.userName) ? [{ type: "text" as const, text: turnContext(options.userName) as string }] : []),
     ],
     cache_control: { type: "ephemeral" },
     messages,
@@ -183,10 +216,13 @@ export async function generate(
       error: errorName(err),
       status: err instanceof Anthropic.APIError ? err.status : undefined,
       request_id: err instanceof Anthropic.APIError ? err.requestID : undefined,
+      // The API's reason for refusing a request; it names fields, not what a message says.
+      detail: err instanceof Anthropic.APIError && err.status === 400 ? err.message.slice(0, 200) : undefined,
     });
     const containerExpired =
       Boolean(conversation.containerId) && err instanceof Anthropic.APIError && (err.status === 400 || err.status === 404) && /container/i.test(err.message);
-    return { kind: "failed", reason, usage, containerExpired };
+    const badRequest = reason === "error" && err instanceof Anthropic.APIError && err.status === 400 && !containerExpired;
+    return { kind: "failed", reason, usage, containerExpired, badRequest };
   } finally {
     clearTimeout(timer);
     clearInterval(stopPoll);
@@ -208,6 +244,8 @@ export interface Answer {
   /** Content of each completed response, in order: paused parts, then the final one. */
   parts: Block[][];
   containerId?: string;
+  /** True when earlier thinking had to be left out; the stored history should lose it too. */
+  droppedThinking?: boolean;
 }
 
 /**
@@ -221,7 +259,7 @@ export async function answer(
   messages: StoredMessage[],
   options: GenerateOptions,
 ): Promise<Answer> {
-  const sent = [...messages];
+  let sent = [...messages];
   const result: Answer = { outcome: { kind: "failed", reason: "error", usage: null }, usages: [], parts: [], containerId: conversation.containerId };
   let prefix = "";
   let retriedContainer = false;
@@ -238,6 +276,14 @@ export async function answer(
       retriedContainer = true;
       result.containerId = undefined;
       log("container_expired", { conversation_id: conversation.id });
+      continue;
+    }
+    if (outcome.kind === "failed" && outcome.badRequest && !result.droppedThinking && hasThinking(sent)) {
+      // Thinking from earlier turns is bound to what came before it (system prompt,
+      // tools, messages). If any of that changed, the API refuses it: go on without it.
+      result.droppedThinking = true;
+      sent = withoutThinking(sent);
+      log("thinking_dropped", { conversation_id: conversation.id });
       continue;
     }
     if (outcome.kind !== "done") break;
@@ -414,9 +460,9 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
     }
     try {
       const conversation = await store.getOrCreateConversation(input.key, input.userId);
-      const incoming: StoredMessage = { role: "user", content: input.content };
       await store.addFiles(conversation.id, input.fileIds ?? []);
       const history = await store.getMessages(conversation.id);
+      const incoming: StoredMessage = { role: "user", content: withDate(input.content, history) };
 
       const draftId = Math.floor(Math.random() * 2_000_000_000) + 1;
       const draft = new LiveDraft(
@@ -449,6 +495,8 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
         draft.stop();
       }
       const { outcome } = result;
+      // Keep the stored history in step, so the next message does not fail first.
+      if (result.droppedThinking && outcome.kind !== "failed") await store.replaceMessages(conversation.id, withoutThinking(history));
       for (const usage of result.usages) await recordCharge(store, input.userId, MODELS[conversation.model].id, usage);
       if (result.containerId !== conversation.containerId) await store.setContainer(conversation.id, result.containerId ?? null);
 

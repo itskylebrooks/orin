@@ -37,3 +37,30 @@ describe("errorDetail", () => {
     expect(errorDetail(new Error("plain"))).toBeUndefined();
   });
 });
+
+import { withDate, withoutThinking } from "../src/core/chat.js";
+
+describe("the date note", () => {
+  const noon = new Date("2026-12-21T12:00:00Z");
+  const note = (day: string) => ({ type: "text" as const, text: `[Automatic note, not written by the user: today's date is ${day}.]` });
+
+  it("is added to the first message of a day and not repeated", () => {
+    const first = withDate("hello", [], noon);
+    expect(first).toEqual([note("2026-12-21"), { type: "text", text: "hello" }]);
+    const history = [{ role: "user" as const, content: first }];
+    expect(withDate("again", history, noon)).toBe("again");
+  });
+
+  it("is added again when the day has changed", () => {
+    const history = [{ role: "user" as const, content: [note("2026-12-20"), { type: "text" as const, text: "hello" }] }];
+    expect(withDate("next day", history, noon)).toEqual([note("2026-12-21"), { type: "text", text: "next day" }]);
+  });
+});
+
+describe("withoutThinking", () => {
+  it("removes thinking from assistant turns and leaves the rest", () => {
+    const user = { role: "user" as const, content: "hi" };
+    const assistant = { role: "assistant" as const, content: [{ type: "thinking" as const, thinking: "", signature: "s" }, { type: "text" as const, text: "Hello." }] };
+    expect(withoutThinking([user, assistant])).toEqual([user, { role: "assistant", content: [{ type: "text", text: "Hello." }] }]);
+  });
+});

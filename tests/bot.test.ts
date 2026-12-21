@@ -34,6 +34,17 @@ interface Call {
   payload: Record<string, unknown>;
 }
 
+/** Messages as the user wrote them: without the automatic date note the bot adds. */
+function plain<T>(messages: T): T {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((message: { role: string; content: unknown }) => {
+    if (message.role !== "user" || !Array.isArray(message.content)) return message;
+    const rest = message.content.filter((block: { type: string; text?: string }) => !(block.type === "text" && block.text?.startsWith("[Automatic note, not written by the user: today's date")));
+    const only = rest.length === 1 && rest[0].type === "text" && rest.length !== message.content.length ? rest[0].text : rest;
+    return { ...message, content: only };
+  }) as T;
+}
+
 /** A stand-in for the Anthropic stream: emits `deltas`, then resolves (or hangs until aborted). */
 interface Script {
   deltas: string[];
@@ -252,7 +263,8 @@ describe("web search and uploads", () => {
       { type: "web_fetch_20260318", name: "web_fetch", max_uses: LIMITS.maxWebFetches, max_content_tokens: LIMITS.webFetchMaxTokens },
       { type: "code_execution_20260521", name: "code_execution" },
     ]);
-    expect(JSON.stringify(requests[0]?.system)).toMatch(/Today's date: \d{4}-\d{2}-\d{2}/);
+    expect(JSON.stringify(requests[0]?.system)).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(JSON.stringify(requests[0]?.messages)).toMatch(/today's date is \d{4}-\d{2}-\d{2}/);
   });
 
   it("adds compact source links under an answer that cited the web, without storing them", async () => {
@@ -287,19 +299,39 @@ describe("web search and uploads", () => {
     ]);
     await runtime.handle(message(OWNER, "long research"));
     expect(requests).toHaveLength(2);
-    expect(requests[1]?.messages).toEqual([
+    expect(plain(requests[1]?.messages)).toEqual([
       { role: "user", content: "long research" },
       { role: "assistant", content: part1 },
     ]);
     expect(outbox().map((m) => m.text)).toEqual(["First part, and the rest."]);
     const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 0 }, OWNER);
-    expect(await store.getMessages(conversation.id)).toEqual([
+    expect(plain(await store.getMessages(conversation.id))).toEqual([
       { role: "user", content: "long research" },
       { role: "assistant", content: part1 },
       { role: "assistant", content: part2 },
     ]);
     // Both calls are billed.
     expect(await store.monthSpend(OWNER, currentMonth())).toBeCloseTo(0.014, 9);
+  });
+
+  it("answers without earlier thinking when the API no longer accepts it, and stores the history that way", async () => {
+    const stale = Anthropic.APIError.generate(400, { type: "error", error: { type: "invalid_request_error", message: "thinking block is bound to a different conversation" } }, "bound to a different conversation", new Headers());
+    const thought = [{ type: "thinking", thinking: "", signature: "sig" }, { type: "text", text: "one" }];
+    const { runtime, store, requests, outbox } = setup([{ deltas: ["one"], content: thought }, { deltas: [], error: stale }, { deltas: ["two"] }, { deltas: ["three"] }]);
+    await runtime.handle(message(OWNER, "first"));
+    await runtime.handle(message(OWNER, "second"));
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[1]?.messages)).toContain('"thinking"');
+    expect(JSON.stringify(requests[2]?.messages)).not.toContain('"thinking"');
+    expect(outbox().map((m) => m.text)).toEqual(["one", "two"]);
+    const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 0 }, OWNER);
+    const stored = await store.getMessages(conversation.id);
+    expect(stored).toHaveLength(4);
+    expect(JSON.stringify(stored)).not.toContain('"thinking"');
+    // The next message goes through at the first attempt.
+    await runtime.handle(message(OWNER, "third"));
+    expect(requests).toHaveLength(4);
+    expect(outbox().at(-1)?.text).toBe("three");
   });
 
   it("reuses the code execution container, and starts a new one when it has expired", async () => {
@@ -327,7 +359,7 @@ describe("web search and uploads", () => {
     await runtime.handle(message(OWNER, undefined, priv(OWNER), photo("What is this?")));
     expect(downloads).toEqual(["large"]);
     expect(uploads).toEqual([{ name: "photo.jpg", type: "image/jpeg", size: 3 }]);
-    expect(requests[0]?.messages).toEqual([
+    expect(plain(requests[0]?.messages)).toEqual([
       {
         role: "user",
         content: [
@@ -341,11 +373,11 @@ describe("web search and uploads", () => {
   it("sends a PDF as a document, and other files into the code execution container", async () => {
     const { runtime, requests, outbox } = setup();
     await runtime.handle(message(OWNER, undefined, priv(OWNER), doc("report.pdf", "application/pdf")));
-    expect(requests[0]?.messages).toEqual([{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }]);
+    expect(plain(requests[0]?.messages)).toEqual([{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }]);
 
     await runtime.handle(message(OWNER, "/new"));
     await runtime.handle(message(OWNER, undefined, priv(OWNER), { ...doc("data.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), caption: "Sum column B" }));
-    expect(requests[1]?.messages).toEqual([
+    expect(plain(requests[1]?.messages)).toEqual([
       {
         role: "user",
         content: [
@@ -520,11 +552,11 @@ describe("spending, limits and bounded context", () => {
 
     await runtime.handle(message(OWNER, "new question"));
     expect((requests[0]?.messages as unknown[]).length).toBe(3);
-    expect(await store.getMessages(conversation.id)).toEqual([{ role: "assistant", content: [compaction, answer] }]);
+    expect(plain(await store.getMessages(conversation.id))).toEqual([{ role: "assistant", content: [compaction, answer] }]);
 
     // The next request starts from the summary instead of the full history.
     await runtime.handle(message(OWNER, "follow-up"));
-    expect(requests[1]?.messages).toEqual([
+    expect(plain(requests[1]?.messages)).toEqual([
       { role: "assistant", content: [compaction, answer] },
       { role: "user", content: "follow-up" },
     ]);
@@ -535,7 +567,7 @@ describe("spending, limits and bounded context", () => {
     const { runtime, store, outbox } = setup({ deltas: ["Answer"], content: [{ type: "compaction", content: null }, answer] });
     await runtime.handle(message(OWNER, "question"));
     const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 0 }, OWNER);
-    expect(await store.getMessages(conversation.id)).toEqual([
+    expect(plain(await store.getMessages(conversation.id))).toEqual([
       { role: "user", content: "question" },
       { role: "assistant", content: [answer] },
     ]);
@@ -719,7 +751,7 @@ describe("bot", () => {
     expect(outbox()).toEqual([
       expect.objectContaining({ chat_id: FRIEND, message_thread_id: 7, text: "Hello **there**" }),
     ]);
-    expect(requests[0]).toMatchObject({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: "first question" }] });
+    expect({ ...requests[0], messages: plain(requests[0]?.messages) }).toMatchObject({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: "first question" }] });
 
     // Same topic: history is replayed. Another topic: a separate conversation.
     await runtime.handle(message(FRIEND, "second", { id: FRIEND, type: "private" }, { message_thread_id: 7 }));
@@ -762,7 +794,7 @@ describe("bot", () => {
 
     await runtime.handle(message(OWNER, "/new"));
     await runtime.handle(message(OWNER, "again"));
-    expect(requests[1]).toMatchObject({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: "again" }] });
+    expect({ ...requests[1], messages: plain(requests[1]?.messages) }).toMatchObject({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: "again" }] });
     expect(outbox().map((m) => m.text)).toContain("Started a new conversation.");
   });
 
@@ -773,7 +805,7 @@ describe("bot", () => {
     expect(requests).toHaveLength(0);
 
     await runtime.handle(message(OWNER, "@test_bot what is 2+2?", group));
-    expect(requests[0]).toMatchObject({ messages: [{ role: "user", content: "what is 2+2?" }] });
+    expect({ ...requests[0], messages: plain(requests[0]?.messages) }).toMatchObject({ messages: [{ role: "user", content: "what is 2+2?" }] });
     expect(sent("sendMessageDraft")).toHaveLength(0);
     expect(sent("sendChatAction")[0]).toMatchObject({ chat_id: -500, action: "typing" });
     expect(outbox()).toHaveLength(1);
