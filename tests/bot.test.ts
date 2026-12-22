@@ -205,7 +205,7 @@ describe("document generation", () => {
     },
   ];
 
-  it("sends a generated file as a document after the answer, then deletes it from the Files API", async () => {
+  it("sends a generated file as a document after the answer, and keeps it for as long as the conversation exists", async () => {
     const content = [...bash("t1", ["file_gen1"]), { type: "text", text: "Your letter is attached." }];
     const { runtime, store, sent, calls, deleted, generated, outbox } = setup({ deltas: ["Your letter is attached."], content, container: { id: "container_9" } });
     generated.set("file_gen1", { filename: "letter.docx", size: 1234 });
@@ -217,12 +217,31 @@ describe("document generation", () => {
     expect(document).toMatchObject({ chat_id: OWNER, message_thread_id: 4, caption: "Here is your file." });
     expect((document?.document as { filename?: string }).filename).toBe("letter.docx");
     expect(sent("sendChatAction").some((action) => action.action === "upload_document")).toBe(true);
-    expect(deleted).toEqual(["file_gen1"]);
+    // The history refers to the file, so it stays until the conversation is deleted.
+    expect(deleted).toEqual([]);
 
     // The container is kept, so the next message can revise the same document.
     const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 4 }, OWNER);
     expect(conversation.containerId).toBe("container_9");
     expect((await store.getMessages(conversation.id))[1]).toEqual({ role: "assistant", content });
+    expect(await store.deleteConversation({ chatId: OWNER, threadId: 4 })).toEqual(["file_gen1"]);
+  });
+
+  it("goes on without a file the API no longer has, and stores the history that way", async () => {
+    const gone = Anthropic.APIError.generate(404, { type: "error", error: { type: "not_found_error", message: "File not found: file_gen1" } }, "File not found: file_gen1", new Headers());
+    const content = [...bash("t1", ["file_gen1"]), { type: "text", text: "Attached." }];
+    const { runtime, store, requests, generated, outbox } = setup([{ deltas: ["Attached."], content }, { deltas: [], error: gone }, { deltas: ["Changed."] }]);
+    generated.set("file_gen1", { filename: "slides.pptx", size: 10 });
+    await runtime.handle(message(OWNER, "make slides"));
+    await runtime.handle(message(OWNER, "add a slide"));
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[1]?.messages)).toContain("file_gen1");
+    expect(JSON.stringify(requests[2]?.messages)).not.toContain("file_gen1");
+    expect(outbox().at(-1)?.text).toBe("Changed.");
+    const conversation = await store.getOrCreateConversation({ chatId: OWNER, threadId: 0 }, OWNER);
+    const stored = await store.getMessages(conversation.id);
+    expect(stored).toHaveLength(4);
+    expect(JSON.stringify(stored)).not.toContain("file_gen1");
   });
 
   it("sends a file that was rewritten under the same name once, in its last version", async () => {
@@ -233,16 +252,16 @@ describe("document generation", () => {
     generated.set("file_other", { filename: "notes.docx", size: 5 });
     await runtime.handle(message(OWNER, "make a report"));
     expect(sent("sendDocument").map((d) => (d.document as { filename?: string }).filename)).toEqual(["report.pdf", "notes.docx"]);
-    expect(deleted.sort()).toEqual(["file_other", "file_v1", "file_v2"]);
+    expect(deleted).toEqual([]);
   });
 
-  it("tells the user when a generated file is too large for Telegram, and still cleans up", async () => {
-    const { runtime, sent, deleted, generated, outbox } = setup({ deltas: ["Done."], content: [...bash("t1", ["file_big"]), { type: "text", text: "Done." }] });
+  it("tells the user when a generated file is too large for Telegram, and still keeps track of it", async () => {
+    const { runtime, store, sent, generated, outbox } = setup({ deltas: ["Done."], content: [...bash("t1", ["file_big"]), { type: "text", text: "Done." }] });
     generated.set("file_big", { filename: "huge.pdf", size: 51 * 1024 * 1024 });
     await runtime.handle(message(OWNER, "make a huge file"));
     expect(sent("sendDocument")).toHaveLength(0);
     expect(outbox().map((m) => m.text)).toEqual(["Done.", "The file I created is over 50 MB, which is more than Telegram lets bots send."]);
-    expect(deleted).toEqual(["file_big"]);
+    expect(await store.deleteConversation({ chatId: OWNER, threadId: 0 })).toEqual(["file_big"]);
   });
 
   it("does nothing extra for an answer without files", async () => {

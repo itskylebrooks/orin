@@ -38,7 +38,7 @@ describe("errorDetail", () => {
   });
 });
 
-import { withDate, withoutThinking } from "../src/core/chat.js";
+import { withDate, withoutFiles, withoutThinking } from "../src/core/chat.js";
 
 describe("the date note", () => {
   const noon = new Date("2026-12-21T12:00:00Z");
@@ -62,5 +62,34 @@ describe("withoutThinking", () => {
     const user = { role: "user" as const, content: "hi" };
     const assistant = { role: "assistant" as const, content: [{ type: "thinking" as const, thinking: "", signature: "s" }, { type: "text" as const, text: "Hello." }] };
     expect(withoutThinking([user, assistant])).toEqual([user, { role: "assistant", content: [{ type: "text", text: "Hello." }] }]);
+  });
+});
+
+describe("withoutFiles", () => {
+  const history = [
+    { role: "user" as const, content: [{ type: "image" as const, source: { type: "file" as const, file_id: "file_photo" } }, { type: "text" as const, text: "look" }] },
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "code_execution_tool_result", tool_use_id: "t1", content: { type: "code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [{ type: "code_execution_output", file_id: "file_made" }] } },
+        { type: "text", text: "done" },
+      ] as never,
+    },
+  ];
+
+  it("removes only the named file when the history has it", () => {
+    const text = JSON.stringify(withoutFiles(history, "file_photo"));
+    expect(text).not.toContain("file_photo");
+    expect(text).toContain("no longer available");
+    expect(text).toContain("file_made");
+  });
+
+  it("removes the files that code runs produced when no file is named or the named one is not there", () => {
+    for (const id of [undefined, "file_unknown"]) {
+      const text = JSON.stringify(withoutFiles(history, id));
+      expect(text).not.toContain("file_made");
+      expect(text).toContain("file_photo");
+      expect(text).toContain('"stdout":"ok"');
+    }
   });
 });

@@ -182,7 +182,7 @@ The fixed messages follow the person's Telegram language: Russian for Russian, E
 
 - Stored: user IDs, names and usernames, conversation messages, each person's memory note if they saved one, and per-call usage records (token counts and cost, never content).
 - A memory note is saved only when its owner presses **Save**, is sent to the model only in their private chat, and is cleared from `/memory` or `/forget`.
-- Uploaded and generated files go through Anthropic's Files API and are not stored by the bot. The database keeps only the IDs of uploads so they can be deleted; generated files are deleted from the Files API as soon as they have been sent.
+- Uploaded and generated files go through Anthropic's Files API and are not stored by the bot. The database keeps only their IDs, so they can be deleted together with the conversation they belong to. A conversation's history refers to its files, and the API refuses a history that names a deleted file.
 - `/new` and **This chat** under `/forget` delete the current conversation, its messages and its uploaded files. **All chats** does the same for every conversation the user started; it leaves the memory note alone. In a private chat, both also delete the topics themselves in Telegram, with their messages; group topics stay.
 - Logs hold IDs, timings, token counts and error names. Message content is never logged.
 - Every table has row level security enabled with no policies, and the public API roles have no privileges. Only the bot's service role key gets in.

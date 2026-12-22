@@ -50,7 +50,7 @@ export type Outcome = (
   | { kind: "refused" }
   | { kind: "timeout"; text: string }
   | { kind: "stopped"; text: string }
-  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean; badRequest?: boolean; fast?: boolean }
+  | { kind: "failed"; reason: "credits" | "busy" | "error"; containerExpired?: boolean; badRequest?: boolean; fast?: boolean; missingFile?: { id?: string } }
 ) & { usage: UsageLike | null };
 
 export interface GenerateOptions {
@@ -120,6 +120,44 @@ export function withoutThinking(messages: StoredMessage[]): StoredMessage[] {
     const kept = message.content.filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
     return { ...message, content: kept.length ? kept : [{ type: "text" as const, text: "…" }] };
   });
+}
+
+const FILE_GONE = "[A file that was here is no longer available.]";
+
+/**
+ * The same messages without references to files that no longer exist in the
+ * Files API, which the API answers with a 404. With `fileId`, only that file
+ * is removed; if it is not found, or none is named, every file a code run
+ * produced is removed, since those are the ones that get deleted.
+ */
+export function withoutFiles(messages: StoredMessage[], fileId?: string): StoredMessage[] {
+  const strip = (only?: string) => {
+    let changed = false;
+    const gone = (id: unknown) => typeof id === "string" && (only === undefined || id === only);
+    const result = messages.map((message) => {
+      if (!Array.isArray(message.content)) return message;
+      const content = message.content.map((block): Anthropic.Beta.BetaContentBlockParam => {
+        if (only !== undefined) {
+          const direct = block.type === "container_upload" ? block.file_id : (block.type === "image" || block.type === "document") && block.source.type === "file" ? block.source.file_id : undefined;
+          if (gone(direct)) {
+            changed = true;
+            return { type: "text", text: FILE_GONE };
+          }
+        }
+        if (block.type !== "code_execution_tool_result" && block.type !== "bash_code_execution_tool_result") return block;
+        const inner = block.content as { content?: unknown };
+        if (!Array.isArray(inner.content)) return block;
+        const kept = inner.content.filter((output) => !(output && typeof output === "object" && "file_id" in output && gone(output.file_id)));
+        if (kept.length === inner.content.length) return block;
+        changed = true;
+        return { ...block, content: { ...inner, content: kept } } as Anthropic.Beta.BetaContentBlockParam;
+      });
+      return { ...message, content } as StoredMessage;
+    });
+    return { result, changed };
+  };
+  const named = fileId ? strip(fileId) : undefined;
+  return named?.changed ? named.result : strip().result;
 }
 
 function hasThinking(messages: StoredMessage[]): boolean {
@@ -241,12 +279,14 @@ export async function generate(
       status: err instanceof Anthropic.APIError ? err.status : undefined,
       request_id: err instanceof Anthropic.APIError ? err.requestID : undefined,
       // The API's reason for refusing a request; it names fields, not what a message says.
-      detail: err instanceof Anthropic.APIError && err.status === 400 ? err.message.slice(0, 200) : undefined,
+      detail: err instanceof Anthropic.APIError && err.status !== undefined && err.status >= 400 && err.status < 500 ? err.message.slice(0, 200) : undefined,
     });
     const containerExpired =
       Boolean(conversation.containerId) && err instanceof Anthropic.APIError && (err.status === 400 || err.status === 404) && /container/i.test(err.message);
     const badRequest = reason === "error" && err instanceof Anthropic.APIError && err.status === 400 && !containerExpired;
-    return { kind: "failed", reason, usage, containerExpired, badRequest, fast };
+    // A 404 that is not about the container is about a file the history refers to.
+    const missingFile = err instanceof Anthropic.NotFoundError && !containerExpired ? { id: /file_[A-Za-z0-9]+/.exec(err.message)?.[0] } : undefined;
+    return { kind: "failed", reason, usage, containerExpired, badRequest, fast, missingFile };
   } finally {
     clearTimeout(timer);
     clearInterval(stopPoll);
@@ -270,6 +310,8 @@ export interface Answer {
   containerId?: string;
   /** True when earlier thinking had to be left out; the stored history should lose it too. */
   droppedThinking?: boolean;
+  /** Set when references to a missing file had to be left out; the stored history should lose them too. */
+  droppedFiles?: { id?: string };
 }
 
 /**
@@ -308,6 +350,13 @@ export async function answer(
       // Fast mode has its own rate limit and can be unavailable: go on at normal speed.
       fast = false;
       log("fast_unavailable", { conversation_id: conversation.id });
+      continue;
+    }
+    if (outcome.kind === "failed" && outcome.missingFile && !result.droppedFiles) {
+      // The history refers to a file that is gone from the Files API: go on without it.
+      result.droppedFiles = outcome.missingFile;
+      sent = withoutFiles(sent, outcome.missingFile.id);
+      log("files_dropped", { conversation_id: conversation.id, named: Boolean(outcome.missingFile.id) });
       continue;
     }
     if (outcome.kind === "failed" && outcome.badRequest && !result.droppedThinking && hasThinking(sent)) {
@@ -359,13 +408,17 @@ export function generatedFileIds(parts: Block[][]): string[] {
 }
 
 /**
- * Sends generated files to the chat as documents, then deletes them from the
- * Files API. A file rewritten under the same name is sent once, in its last version.
+ * Sends generated files to the chat as documents. A file rewritten under the
+ * same name is sent once, in its last version. The files stay in the Files
+ * API for as long as the conversation exists, because its history refers to
+ * them and the API refuses a history that names a deleted file.
  */
-export async function deliverFiles(deps: ChatDeps, api: Api, target: Target, lang: Lang, fileIds: string[]): Promise<number> {
+export async function deliverFiles(deps: ChatDeps, api: Api, target: Target, lang: Lang, fileIds: string[], conversationId: string): Promise<number> {
   if (!fileIds.length) return 0;
   let sent = 0;
-  try {
+  // Remembered first, so they are deleted with the conversation even if sending fails.
+  await deps.store.addFiles(conversationId, fileIds);
+  {
     const found = await Promise.all(fileIds.map((id) => deps.anthropic.files.retrieveMetadata(id).catch(() => null)));
     const latest = new Map<string, { id: string; size: number }>();
     for (const meta of found) if (meta) latest.set(meta.filename, { id: meta.id, size: meta.size_bytes });
@@ -388,9 +441,6 @@ export async function deliverFiles(deps: ChatDeps, api: Api, target: Target, lan
         await sendPlain(api, target, t(lang, "file_send_failed")).catch(() => {});
       }
     }
-  } finally {
-    // Sent or not, nothing generated is left behind in the Files API.
-    await deleteFiles(deps, fileIds);
   }
   return sent;
 }
@@ -534,14 +584,19 @@ export function runTurn(deps: ChatDeps, api: Api, input: TurnInput): Promise<voi
       }
       const { outcome } = result;
       // Keep the stored history in step, so the next message does not fail first.
-      if (result.droppedThinking && outcome.kind !== "failed") await store.replaceMessages(conversation.id, withoutThinking(history));
+      if ((result.droppedThinking || result.droppedFiles) && outcome.kind !== "failed") {
+        let repaired = history;
+        if (result.droppedFiles) repaired = withoutFiles(repaired, result.droppedFiles.id);
+        if (result.droppedThinking) repaired = withoutThinking(repaired);
+        await store.replaceMessages(conversation.id, repaired);
+      }
       for (const usage of result.usages) await recordCharge(store, input.userId, MODELS[conversation.model].id, usage);
       if (result.containerId !== conversation.containerId) await store.setContainer(conversation.id, result.containerId ?? null);
 
       switch (outcome.kind) {
         case "done": {
           if (outcome.text.trim()) await sendAnswer(api, target, outcome.text + sourcesLine(input.lang, result.parts));
-          await deliverFiles(deps, api, target, input.lang, generatedFileIds(result.parts));
+          await deliverFiles(deps, api, target, input.lang, generatedFileIds(result.parts), conversation.id);
           const next = historyAfter(incoming, result.parts);
           if (next.replace) await store.replaceMessages(conversation.id, next.messages);
           else await store.appendMessages(conversation.id, next.messages);
